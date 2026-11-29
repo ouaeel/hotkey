@@ -308,12 +308,12 @@ def run(entry, ctx, prepare_only: bool = False) -> str:
     if action == "app":
         op = value.lower()
         handlers = {
-            "settings": ctx.open_settings,
-            "reload": ctx.reload,
-            "suspend": ctx.toggle_suspend,
+            "settings": getattr(ctx, "request_settings", ctx.open_settings),
+            "reload": getattr(ctx, "request_reload", ctx.reload),
+            "suspend": getattr(ctx, "request_suspend", ctx.toggle_suspend),
             "config": ctx.open_config,
             "log": ctx.open_log,
-            "quit": ctx.quit,
+            "quit": ctx.quit,  # already posts to the Win32 thread
         }
         handler = handlers.get(op)
         if handler is None:
@@ -329,7 +329,11 @@ def run(entry, ctx, prepare_only: bool = False) -> str:
         return f"summoned {value} ({what})"
 
     if action == "profile":
-        setter = getattr(ctx, "set_profile", None)
+        # Hotkey actions run on a worker so they cannot stall the low-level
+        # hook thread; profile changes must land back on the Win32 thread.
+        setter = getattr(ctx, "request_set_profile", None)
+        if not callable(setter):
+            setter = getattr(ctx, "set_profile", None)
         if not callable(setter):
             raise ActionError("profile switching is unavailable")
         return str(setter(value))

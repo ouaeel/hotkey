@@ -43,11 +43,19 @@ WM_PAUSE = win32.WM_APP + 7
 WM_MACROKEY = win32.WM_APP + 8
 WM_UPDATE = win32.WM_APP + 9
 WM_UPDATE_CHECK = win32.WM_APP + 10
+WM_SUSPEND = win32.WM_APP + 11
+WM_PROFILE = win32.WM_APP + 12
 
 TIMER_WATCH = 1
 TIMER_HOLD = 2
 TIMER_UPDATE = 3
+TIMER_HOOK = 4
 UPDATE_FIRST_DELAY_MS = 10000
+# Windows silently drops a low-level hook when its callback is late.  On this
+# machine LowLevelHooksTimeout is only 200 ms.  If real input reaches Windows
+# but neither hook callback fires, reinstall the mouse hook instead of waiting
+# for the user to open the settings window.
+HOOK_ACTIVITY_STALE = 2.0
 TRAY_UID = 1
 # Only the two side buttons are ever eaten by the mouse hook. Swallowing a
 # left/right/middle click (which a chord like "Mouse5+MouseLeft" used to do)
@@ -148,7 +156,16 @@ class App:
         self.hook = None
         self.mouse_hook = None
         self.engine = None
+        self._mouse_bindings: tuple = ()
         self._swallowed: set[int] = set()
+        # Hook liveness state. Windows can remove a low-level hook without
+        # telling us; compare real input with the last callback we received.
+        self._last_mouse_activity = time.monotonic()
+        self._last_keyboard_activity = time.monotonic()
+        self._last_cursor_pos = win32.get_cursor_pos()
+        # Profile switches requested from an action worker are applied on the
+        # Win32 thread, like config writes from the settings window.
+        self._profile_queue: queue.Queue[str] = queue.Queue(maxsize=8)
         self._entries_by_index: dict[int, config.Entry] = {}
         # Config writes requested from the settings/macro-panel Tk threads are
         # marshalled through this queue onto the single Win32 message loop.
@@ -210,6 +227,7 @@ class App:
         self._register_all()
         self._update_tray()
         win32.user32.SetTimer(win32.HWND(self.hwnd), TIMER_WATCH, 2500, None)
+        win32.user32.SetTimer(win32.HWND(self.hwnd), TIMER_HOOK, 1000, None)
         self._schedule_update_check(UPDATE_FIRST_DELAY_MS)
         log.info("running: %d hotkeys, config=%s", self.active_count, self.path)
         if self._failures:
@@ -577,9 +595,11 @@ class App:
             leader_timeout_ms = self.cfg.settings.get("leader_timeout_ms", 1200)
         self.engine = TriggerEngine(list(bindings) + list(mouse_bindings),
                                    leader_timeout_ms=leader_timeout_ms)
+        self._mouse_bindings = tuple(mouse_bindings)
         if bindings:
             try:
-                self.hook = KeyboardHook(self._hook_event)
+                self.hook = KeyboardHook(
+                    self._hook_event, on_activity=self._note_keyboard_activity)
                 if not self.hook.installed:
                     raise RuntimeError("SetWindowsHookEx failed")
                 log.info("keyboard hook installed (%d bindings)", len(bindings))
@@ -590,7 +610,8 @@ class App:
                             str(exc), error=True)
         if mouse_bindings:
             try:
-                self.mouse_hook = MouseHook(self._hook_event)
+                self.mouse_hook = MouseHook(
+                    self._hook_event, on_activity=self._note_mouse_activity)
                 if not self.mouse_hook.installed:
                     raise RuntimeError("SetWindowsHookEx failed")
                 log.info("mouse hook installed (%d bindings)", len(mouse_bindings))
@@ -610,7 +631,11 @@ class App:
         self.hook = None
         self.mouse_hook = None
         self.engine = None
+        self._mouse_bindings = ()
         self._swallowed.clear()
+        self._last_mouse_activity = time.monotonic()
+        self._last_keyboard_activity = time.monotonic()
+        self._last_cursor_pos = win32.get_cursor_pos()
         if self.hwnd:
             try:
                 win32.user32.KillTimer(win32.HWND(self.hwnd), TIMER_HOLD)
@@ -629,7 +654,8 @@ class App:
         if self.mouse_hook is not None:
             return
         try:
-            self.mouse_hook = MouseHook(self._hook_event)
+            self.mouse_hook = MouseHook(
+                self._hook_event, on_activity=self._note_mouse_activity)
             if not self.mouse_hook.installed:
                 raise RuntimeError("SetWindowsHookEx failed")
             log.info("mouse capture hook installed")
@@ -644,6 +670,67 @@ class App:
                 self.capture_events.get_nowait()
             except queue.Empty:
                 return
+
+    def _note_mouse_activity(self) -> None:
+        """Called by the mouse hook for every message it still receives."""
+        self._last_mouse_activity = time.monotonic()
+
+    def _note_keyboard_activity(self) -> None:
+        """Used to avoid mistaking typing for a dead mouse hook."""
+        self._last_keyboard_activity = time.monotonic()
+
+    def _check_hook_health(self) -> None:
+        """Reinstall the mouse hook if Windows silently removed it.
+
+        LowLevelHooksTimeout is only 200 ms here.  If real input reaches
+        Windows while neither hook callback fires, the mouse hook has been
+        dropped; hold/double bindings then stop until the app reloads.
+        """
+        if self.mouse_hook is None:
+            return
+        now = time.monotonic()
+        pos = win32.get_cursor_pos()
+        cursor_moved = pos != self._last_cursor_pos
+        self._last_cursor_pos = pos
+        if now - self._last_mouse_activity <= HOOK_ACTIVITY_STALE:
+            return
+        button_down = win32.mouse_buttons_down()
+        keyboard_busy = (self.hook is not None
+                         and now - self._last_keyboard_activity <= HOOK_ACTIVITY_STALE)
+        recent_input = win32.last_input_age() <= HOOK_ACTIVITY_STALE
+        mouse_evidence = cursor_moved or button_down
+        # With a keyboard hook installed, recent input that is not keyboard
+        # activity must be a mouse click whose events we never received.
+        missing_events = (self.hook is not None and recent_input
+                          and not keyboard_busy)
+        if mouse_evidence or missing_events:
+            log.warning("mouse hook stopped receiving input; reinstalling")
+            self._restart_mouse_hook()
+            self._last_mouse_activity = time.monotonic()
+
+    def _restart_mouse_hook(self) -> None:
+        """Replace only the mouse hook; native hotkeys and the engine stay."""
+        from .hooks import MouseHook
+        if self.mouse_hook is not None:
+            try:
+                self.mouse_hook.close()
+            except Exception:
+                pass
+            self.mouse_hook = None
+        self._swallowed.clear()
+        if self._capture_paused:
+            self._start_capture_hook()
+        elif self._mouse_bindings:
+            try:
+                self.mouse_hook = MouseHook(
+                    self._hook_event, on_activity=self._note_mouse_activity)
+                if not self.mouse_hook.installed:
+                    raise RuntimeError("SetWindowsHookEx failed")
+                log.info("mouse hook reinstalled (%d bindings)",
+                         len(self._mouse_bindings))
+            except Exception as exc:
+                log.error("mouse hook reinstall failed: %s", exc)
+                self.mouse_hook = None
 
     def _hook_event(self, kind: str, vk: int) -> bool:
         """Feed one key/mouse event; True means the event was consumed."""
@@ -740,6 +827,21 @@ class App:
         detail = str(entry.value or entry.description or "").strip()
         log.info("hotkey %s -> %s%s", entry.display, entry.action,
                  f" ({detail})" if detail else "")
+        if prepare_only:
+            # Keep the Win32 thread free: a slow action (summon, SendInput,
+            # ShellExecute) on the hook-owning thread can make Windows remove
+            # the low-level hook after LowLevelHooksTimeout (200 ms here).
+            threading.Thread(
+                target=self._execute_action,
+                args=(entry, prepare_only),
+                name="hotkey-action",
+                daemon=True,
+            ).start()
+        else:
+            self._execute_action(entry, prepare_only)
+
+    def _execute_action(self, entry: config.Entry,
+                        prepare_only: bool = False) -> None:
         try:
             what = actions.run(entry, self, prepare_only=prepare_only)
             log.debug("ok: %s", what)
@@ -1038,6 +1140,20 @@ class App:
     def request_reload(self) -> None:
         win32.user32.PostMessageW(win32.HWND(self.hwnd), WM_RELOAD, 0, 0)
 
+    def request_suspend(self) -> None:
+        win32.user32.PostMessageW(win32.HWND(self.hwnd), WM_SUSPEND, 0, 0)
+
+    def request_set_profile(self, name: str) -> None:
+        try:
+            self._profile_queue.put_nowait(str(name))
+        except queue.Full:
+            try:
+                self._profile_queue.get_nowait()
+            except queue.Empty:
+                pass
+            self._profile_queue.put_nowait(str(name))
+        win32.user32.PostMessageW(win32.HWND(self.hwnd), WM_PROFILE, 0, 0)
+
     def request_settings(self) -> None:
         win32.user32.PostMessageW(win32.HWND(self.hwnd), WM_SETTINGS, 0, 0)
 
@@ -1134,6 +1250,8 @@ class App:
                     for b in fired:
                         self._post_fire(b.index)
                     self._sync_hold_timer()
+                elif int(wparam) == TIMER_HOOK:
+                    self._check_hook_health()
                 elif int(wparam) == TIMER_UPDATE:
                     self._check_updates()
                     hours = self.cfg.settings.get("update_interval_hours", 6)
@@ -1154,6 +1272,17 @@ class App:
                 return 0
             if msg == WM_RELOAD:
                 self.reload()
+                return 0
+            if msg == WM_SUSPEND:
+                self.toggle_suspend()
+                return 0
+            if msg == WM_PROFILE:
+                try:
+                    name = self._profile_queue.get_nowait()
+                except queue.Empty:
+                    name = ""
+                if name:
+                    self.set_profile(name)
                 return 0
             if msg == WM_MACROKEY:
                 self._apply_config_requests()
@@ -1366,6 +1495,7 @@ class App:
         log.info("shutting down")
         self.cancel_power_action(notify=False)
         win32.user32.KillTimer(win32.HWND(self.hwnd), TIMER_WATCH)
+        win32.user32.KillTimer(win32.HWND(self.hwnd), TIMER_HOOK)
         self.macro.cancel()
         if self._macro_panel is not None:
             try:

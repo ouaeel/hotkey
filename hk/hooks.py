@@ -73,8 +73,9 @@ class MSLLHOOKSTRUCT(Structure):
 
 
 class _HookProc:
-    def __init__(self, on_event):
+    def __init__(self, on_event, on_activity=None):
         self.on_event = on_event
+        self.on_activity = on_activity
         self._ref = None
         self.hook = 0
 
@@ -92,6 +93,11 @@ class _HookProc:
     def _callback(self, ncode, wparam, lparam):
         try:
             if ncode == 0:
+                if self.on_activity is not None:
+                    try:
+                        self.on_activity()
+                    except Exception:
+                        pass
                 info = ctypes.cast(ctypes.c_void_p(lparam), POINTER(KBDLLHOOKSTRUCT)).contents
                 if not (info.flags & LLKHF_INJECTED):
                     vk = int(info.vkCode)
@@ -471,9 +477,9 @@ class TriggerEngine:
 
 
 class KeyboardHook:
-    def __init__(self, on_event):
+    def __init__(self, on_event, on_activity=None):
         self.on_event = on_event
-        self._proc = _HookProc(on_event)
+        self._proc = _HookProc(on_event, on_activity=on_activity)
         self.installed = self._proc.install()
 
     def close(self) -> None:
@@ -482,8 +488,9 @@ class KeyboardHook:
 
 
 class _MouseHookProc:
-    def __init__(self, on_event):
+    def __init__(self, on_event, on_activity=None):
         self.on_event = on_event
+        self.on_activity = on_activity
         self._ref = None
         self.hook = 0
 
@@ -505,6 +512,11 @@ class _MouseHookProc:
                 msg = int(wparam)
                 info = ctypes.cast(ctypes.c_void_p(lparam),
                                    POINTER(MSLLHOOKSTRUCT)).contents
+                if self.on_activity is not None:
+                    try:
+                        self.on_activity()
+                    except Exception:
+                        pass
                 # Ignore only our own macro playback.  Third-party injected
                 # clicks (gaming mice, remote desktop) are real user input and
                 # must still reach the trigger engine.
@@ -540,9 +552,9 @@ class _MouseHookProc:
 
 
 class MouseHook:
-    def __init__(self, on_event):
+    def __init__(self, on_event, on_activity=None):
         self.on_event = on_event
-        self._proc = _MouseHookProc(on_event)
+        self._proc = _MouseHookProc(on_event, on_activity=on_activity)
         self.installed = self._proc.install()
 
     def close(self) -> None:

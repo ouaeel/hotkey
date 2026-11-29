@@ -1080,6 +1080,85 @@ def _test_editor_trigger_roundtrip() -> str:
     return "hold/double/tap preserved"
 
 
+def _test_hook_heartbeat() -> str:
+    """A silently removed mouse hook is detected from real input."""
+    from .app import App
+
+    app = App.__new__(App)
+    app.mouse_hook = object()
+    app.hook = object()  # keyboard hook is installed
+    app._capture_paused = False
+    app._mouse_bindings = (object(),)
+    app._swallowed = set()
+    app._last_cursor_pos = (10, 10)
+    app._last_mouse_activity = time.monotonic() - 10.0
+    app._last_keyboard_activity = time.monotonic() - 10.0
+    restarted: list[int] = []
+    app._restart_mouse_hook = lambda: restarted.append(1)
+
+    old_pos = win32.get_cursor_pos
+    old_buttons = win32.mouse_buttons_down
+    old_age = win32.last_input_age
+    win32.get_cursor_pos = lambda: (12, 10)
+    win32.mouse_buttons_down = lambda: False
+    win32.last_input_age = lambda: 0.1
+    try:
+        # Cursor moved, but the hook callback never saw it.
+        app._check_hook_health()
+        assert len(restarted) == 1, restarted
+
+        # Typing while the mouse hook is alive must not trigger a reinstall.
+        app._last_cursor_pos = (10, 10)
+        app._last_mouse_activity = time.monotonic()
+        app._last_keyboard_activity = time.monotonic()
+        app._check_hook_health()
+        assert len(restarted) == 1, restarted
+
+        # Recent non-keyboard input with no mouse callback means a dead hook,
+        # even when the cursor did not move (a side-button click).
+        app._last_mouse_activity = time.monotonic() - 10.0
+        app._last_keyboard_activity = time.monotonic() - 10.0
+        app._check_hook_health()
+        assert len(restarted) == 2, restarted
+    finally:
+        win32.get_cursor_pos = old_pos
+        win32.mouse_buttons_down = old_buttons
+        win32.last_input_age = old_age
+    return "silent hook removal recovered"
+
+
+def _test_hotkey_actions_async() -> str:
+    """Hotkey actions must not run on the hook-owning Win32 thread."""
+    from .app import App
+
+    entry = config.Entry(
+        keys="Mouse4", action="keys", value="ctrl+v", index=11,
+        enabled=True, mods=0, vk=0x05, vks=(0x05,))
+    app = App.__new__(App)
+    app.use_tray = False
+    app._entries_by_index = {entry.index: entry}
+    app.note_fire = lambda *_a, **_k: None
+    done = threading.Event()
+    seen_threads: list[int] = []
+    main_thread = threading.get_ident()
+
+    def fake_run(_entry, _ctx, prepare_only=False):
+        seen_threads.append(threading.get_ident())
+        assert prepare_only, "hotkey fire must use prepare_only"
+        done.set()
+        return "ok"
+
+    old_run = actions.run
+    actions.run = fake_run
+    try:
+        app._on_hook_fire(entry.index)
+        assert done.wait(2.0), "action worker never ran"
+    finally:
+        actions.run = old_run
+    assert seen_threads and seen_threads[0] != main_thread, seen_threads
+    return "action kept off hook thread"
+
+
 def _test_silent_startup() -> str:
     """A legacy start_with_window=true must never open the settings UI."""
     from .app import App
@@ -1142,6 +1221,8 @@ def run(config_path: str, full: bool = False) -> int:
     results.check("restart power API", _test_restart_api)
     results.check("injected mouse clicks", _test_injected_clicks)
     results.check("native hotkey fallback", _test_native_fallback)
+    results.check("hook heartbeat recovery", _test_hook_heartbeat)
+    results.check("hotkey actions async", _test_hotkey_actions_async)
     results.check("editor trigger round-trip", _test_editor_trigger_roundtrip)
     results.check("silent startup", _test_silent_startup)
     results.check("validation + safe macro keys", _test_validation)

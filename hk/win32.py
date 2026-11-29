@@ -748,6 +748,26 @@ def is_key_down(vk: int) -> bool:
     return bool(user32.GetAsyncKeyState(vk) & 0x8000)
 
 
+class LASTINPUTINFO(Structure):
+    _fields_ = [("cbSize", UINT), ("dwTime", DWORD)]
+
+
+def last_input_age() -> float:
+    """Seconds since the last keyboard or mouse input (large if unavailable)."""
+    info = LASTINPUTINFO()
+    info.cbSize = sizeof(info)
+    if not user32.GetLastInputInfo(byref(info)):
+        return float("inf")
+    tick = int(kernel32.GetTickCount() & 0xFFFFFFFF)
+    return max(0.0, (tick - int(info.dwTime)) & 0xFFFFFFFF) / 1000.0
+
+
+def mouse_buttons_down() -> bool:
+    """True while any mouse button is physically held."""
+    return any(user32.GetAsyncKeyState(vk) & 0x8000
+               for vk in (0x01, 0x02, 0x04, 0x05, 0x06))
+
+
 # --- foreground application (per-app hotkeys) -------------------------------
 def normalize_app(name: str) -> str:
     """Lower-case base name of an executable: 'C:\\X\\Chrome.EXE' -> 'chrome.exe'."""
