@@ -706,7 +706,27 @@ class App:
         if mouse_evidence or missing_events:
             log.warning("mouse hook stopped receiving input; reinstalling")
             self._restart_mouse_hook()
+            # A dropped hook can miss the press that started a hold.  After
+            # reinstalling, ask the engine about buttons that are still held so
+            # a long press can mature instead of being lost with the old hook.
+            self._replay_held_buttons()
             self._last_mouse_activity = time.monotonic()
+
+    def _replay_held_buttons(self) -> None:
+        """Feed physically held mouse buttons back into the trigger engine."""
+        if self.engine is None:
+            return
+        mods = win32.current_mods()
+        app = win32.foreground_app() if any(
+            self.engine.needs_app(vk) for vk in keys.MOUSE_VKS) else ""
+        now = time.monotonic()
+        for vk in sorted(keys.MOUSE_VKS):
+            if not win32.is_key_down(vk):
+                continue
+            if vk in self.engine.pressed:
+                continue
+            self.engine.feed_down(vk, mods, now, app)
+        self._sync_hold_timer()
 
     def _restart_mouse_hook(self) -> None:
         """Replace only the mouse hook; native hotkeys and the engine stay."""

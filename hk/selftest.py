@@ -1090,6 +1090,7 @@ def _test_hook_heartbeat() -> str:
     app._capture_paused = False
     app._mouse_bindings = (object(),)
     app._swallowed = set()
+    app.engine = None
     app._last_cursor_pos = (10, 10)
     app._last_mouse_activity = time.monotonic() - 10.0
     app._last_keyboard_activity = time.monotonic() - 10.0
@@ -1120,10 +1121,28 @@ def _test_hook_heartbeat() -> str:
         app._last_keyboard_activity = time.monotonic() - 10.0
         app._check_hook_health()
         assert len(restarted) == 2, restarted
+
+        # A dropped hook can miss the press that started a hold.  After
+        # reinstalling, the still-held button must be fed back into the engine.
+        from .hooks import Binding, TriggerEngine
+        app.engine = TriggerEngine(
+            [Binding(index=1, mods=0, vks=(6,), trigger="hold", hold_ms=400)])
+        app._sync_hold_timer = lambda: None
+        app._last_cursor_pos = (10, 10)
+        app._last_mouse_activity = time.monotonic() - 10.0
+        app._last_keyboard_activity = time.monotonic() - 10.0
+        old_is_down = win32.is_key_down
+        win32.is_key_down = lambda vk: vk == 6
+        app._check_hook_health()
+        assert len(restarted) == 3, restarted
+        assert 6 in app.engine.pressed, sorted(app.engine.pressed)
+        assert app.engine._hold, app.engine._hold
+        app.engine.feed_up(6, time.monotonic())
     finally:
         win32.get_cursor_pos = old_pos
         win32.mouse_buttons_down = old_buttons
         win32.last_input_age = old_age
+        win32.is_key_down = old_is_down
     return "silent hook removal recovered"
 
 
