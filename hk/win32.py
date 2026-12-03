@@ -36,6 +36,10 @@ try:
     powrprof = ctypes.WinDLL("powrprof", use_last_error=True)
 except OSError:  # pragma: no cover - older / stripped systems
     powrprof = None
+try:
+    wtsapi32 = ctypes.WinDLL("wtsapi32", use_last_error=True)
+except OSError:  # pragma: no cover - stripped systems
+    wtsapi32 = None
 
 HWND = HANDLE = HINSTANCE = HICON = HCURSOR = HBRUSH = HMENU = c_void_p
 UINT = c_uint32
@@ -80,7 +84,18 @@ WM_COMMAND = 0x0111
 WM_TIMER = 0x0113
 WM_NULL = 0x0000
 WM_HOTKEY = 0x0312
+WM_POWERBROADCAST = 0x0218
+WM_WTSSESSION_CHANGE = 0x02B1
 WM_APP = 0x8000
+
+# WM_POWERBROADCAST wParam values for returning from sleep/standby.
+PBT_APMRESUMECRITICAL = 0x0006
+PBT_APMRESUMESUSPEND = 0x0007
+PBT_APMRESUMEAUTOMATIC = 0x0012
+# WM_WTSSESSION_CHANGE wParam values we care about.
+WTS_SESSION_LOCK = 0x7
+WTS_SESSION_UNLOCK = 0x8
+NOTIFY_FOR_THIS_SESSION = 0
 WM_SETICON = 0x0080
 ICON_SMALL = 0
 ICON_BIG = 1
@@ -236,6 +251,11 @@ shell32.ShellExecuteW.argtypes = [HWND, c_wchar_p, c_wchar_p, c_wchar_p, c_wchar
 shell32.ShellExecuteW.restype = HINSTANCE
 user32.SetTimer.argtypes = [HWND, ctypes.c_size_t, UINT, c_void_p]
 user32.KillTimer.argtypes = [HWND, ctypes.c_size_t]
+if wtsapi32 is not None:
+    wtsapi32.WTSRegisterSessionNotification.argtypes = [HWND, DWORD]
+    wtsapi32.WTSRegisterSessionNotification.restype = ctypes.c_bool
+    wtsapi32.WTSUnRegisterSessionNotification.argtypes = [HWND]
+    wtsapi32.WTSUnRegisterSessionNotification.restype = ctypes.c_bool
 user32.LoadImageW.argtypes = [HINSTANCE, LPCWSTR, UINT, c_int, c_int, UINT]
 user32.LoadImageW.restype = HANDLE
 user32.LoadIconW.argtypes = [HINSTANCE, c_void_p]
@@ -768,6 +788,18 @@ def mouse_buttons_down() -> bool:
                for vk in (0x01, 0x02, 0x04, 0x05, 0x06))
 
 
+def mouse_press_since_last_check() -> bool:
+    """Whether a mouse button went down since this function last ran.
+
+    GetAsyncKeyState's low bit still reports a press that has already been
+    released, so a dead hook is caught even by a quick click.  This matters
+    when the config has no keyboard hook (nothing else would notice the lost
+    click).  Calling it clears the bits, so call it once per health check.
+    """
+    return any(user32.GetAsyncKeyState(vk) & 0x0001
+               for vk in (0x01, 0x02, 0x04, 0x05, 0x06))
+
+
 # --- foreground application (per-app hotkeys) -------------------------------
 def normalize_app(name: str) -> str:
     """Lower-case base name of an executable: 'C:\\X\\Chrome.EXE' -> 'chrome.exe'."""
@@ -924,6 +956,26 @@ def find_app_window(exe: str) -> int | None:
         if is_fg:
             return hwnd
     return candidates[0][1]
+
+
+def register_session_notification(hwnd: int) -> bool:
+    """Ask Windows for lock/unlock (WM_WTSSESSION_CHANGE) messages."""
+    if wtsapi32 is None or not hwnd:
+        return False
+    try:
+        return bool(wtsapi32.WTSRegisterSessionNotification(
+            HWND(hwnd), NOTIFY_FOR_THIS_SESSION))
+    except Exception:
+        return False
+
+
+def unregister_session_notification(hwnd: int) -> None:
+    if wtsapi32 is None or not hwnd:
+        return
+    try:
+        wtsapi32.WTSUnRegisterSessionNotification(HWND(hwnd))
+    except Exception:
+        pass
 
 
 def activate_window(hwnd: int) -> None:

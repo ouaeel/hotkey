@@ -50,7 +50,12 @@ TIMER_WATCH = 1
 TIMER_HOLD = 2
 TIMER_UPDATE = 3
 TIMER_HOOK = 4
+TIMER_REARM = 5
 UPDATE_FIRST_DELAY_MS = 10000
+# Windows can drop low-level hooks while the session is locked or suspended.
+# Re-install them shortly after wake/unlock rather than relying on the
+# activity watchdog, which cannot always prove a hook is dead.
+REARM_DELAY_MS = 1000
 # Windows silently drops a low-level hook when its callback is late.  On this
 # machine LowLevelHooksTimeout is only 200 ms.  If real input reaches Windows
 # but neither hook callback fires, reinstall the mouse hook instead of waiting
@@ -256,6 +261,10 @@ class App:
             0, "HotkeyMainWindow", APP_NAME, 0, 0, 0, 0, 0, None, None, hinst, None))
         if not self.hwnd:
             raise OSError(ctypes.get_last_error(), "CreateWindowExW failed")
+        # Unlock notifications let us recover hooks that Windows removed while
+        # the workstation was locked (for example during modern standby).
+        if not win32.register_session_notification(self.hwnd):
+            log.debug("session unlock notifications unavailable")
 
     # -- icon ----------------------------------------------------------------
     def _icon(self, active: bool) -> int:
@@ -679,6 +688,22 @@ class App:
         """Used to avoid mistaking typing for a dead mouse hook."""
         self._last_keyboard_activity = time.monotonic()
 
+    def _schedule_rearm(self) -> None:
+        """Rebuild hooks shortly after waking or unlocking the session.
+
+        Windows may remove low-level hooks when the session is suspended or
+        locked.  The activity watchdog cannot always prove that (a quick click
+        leaves no button held, and a mouse-only config has no keyboard hook),
+        so recover at the boundary instead of waiting for a lucky guess.
+        """
+        if not self.hwnd:
+            return
+        try:
+            win32.user32.SetTimer(
+                win32.HWND(self.hwnd), TIMER_REARM, REARM_DELAY_MS, None)
+        except Exception:
+            pass
+
     def _check_hook_health(self) -> None:
         """Reinstall the mouse hook if Windows silently removed it.
 
@@ -689,6 +714,10 @@ class App:
         if self.mouse_hook is None:
             return
         now = time.monotonic()
+        # Consume the "pressed since last call" bits every pass so they only
+        # describe the last second, then a quick click left by a dead hook is
+        # still visible after the button is already up.
+        clicked = win32.mouse_press_since_last_check()
         pos = win32.get_cursor_pos()
         cursor_moved = pos != self._last_cursor_pos
         self._last_cursor_pos = pos
@@ -698,7 +727,23 @@ class App:
         keyboard_busy = (self.hook is not None
                          and now - self._last_keyboard_activity <= HOOK_ACTIVITY_STALE)
         recent_input = win32.last_input_age() <= HOOK_ACTIVITY_STALE
-        mouse_evidence = cursor_moved or button_down
+        # Cursor movement only proves the hook is dead when Windows also saw
+        # real input: our own macro playback moves the pointer with
+        # SetCursorPos, which queues no input and therefore no hook message.
+        cursor_evidence = cursor_moved and recent_input
+        # A button that is still physically held is not proof by itself: a
+        # normal long press produces no new hook messages after its initial
+        # down.  It only proves a missed press when the hook never registered
+        # it.  Without this, every drag longer than two seconds looked like a
+        # dead hook and triggered a reinstall (unhooking momentarily), which
+        # is exactly when a hold press can be lost.
+        if self.engine is not None:
+            missed_press = any(
+                win32.is_key_down(vk) and vk not in self.engine.pressed
+                for vk in keys.MOUSE_VKS)
+        else:
+            missed_press = button_down
+        mouse_evidence = cursor_evidence or missed_press or clicked
         # With a keyboard hook installed, recent input that is not keyboard
         # activity must be a mouse click whose events we never received.
         missing_events = (self.hook is not None and recent_input
@@ -771,7 +816,7 @@ class App:
             now = time.monotonic()
             app = win32.foreground_app() if self.engine.needs_app(vk) else ""
             fired = (self.engine.feed_down(vk, mods, now, app) if kind == "down"
-                     else self.engine.feed_up(vk, now, app))
+                     else self.engine.feed_up(vk, now, app, mods))
             for b in fired:
                 self._post_fire(b.index)
             hint = self.engine.take_hint() if kind == "down" else None
@@ -1248,6 +1293,17 @@ class App:
             if msg == win32.WM_HOTKEY:
                 self._on_hotkey(int(wparam))
                 return 0
+            if msg == win32.WM_POWERBROADCAST:
+                if int(wparam) in (win32.PBT_APMRESUMEAUTOMATIC,
+                                   win32.PBT_APMRESUMESUSPEND,
+                                   win32.PBT_APMRESUMECRITICAL):
+                    self._schedule_rearm()
+                    return 1
+                return 0
+            if msg == win32.WM_WTSSESSION_CHANGE:
+                if int(wparam) == win32.WTS_SESSION_UNLOCK:
+                    self._schedule_rearm()
+                return 0
             if msg == WM_TRAY:
                 event = int(lparam) & 0xFFFF
                 if event in (win32.WM_LBUTTONDBLCLK,):
@@ -1272,6 +1328,14 @@ class App:
                     self._sync_hold_timer()
                 elif int(wparam) == TIMER_HOOK:
                     self._check_hook_health()
+                elif int(wparam) == TIMER_REARM:
+                    try:
+                        win32.user32.KillTimer(
+                            win32.HWND(self.hwnd), TIMER_REARM)
+                    except Exception:
+                        pass
+                    log.info("re-arming hooks after wake or unlock")
+                    self._register_all()
                 elif int(wparam) == TIMER_UPDATE:
                     self._check_updates()
                     hours = self.cfg.settings.get("update_interval_hours", 6)
@@ -1516,6 +1580,8 @@ class App:
         self.cancel_power_action(notify=False)
         win32.user32.KillTimer(win32.HWND(self.hwnd), TIMER_WATCH)
         win32.user32.KillTimer(win32.HWND(self.hwnd), TIMER_HOOK)
+        win32.user32.KillTimer(win32.HWND(self.hwnd), TIMER_REARM)
+        win32.unregister_session_notification(self.hwnd)
         self.macro.cancel()
         if self._macro_panel is not None:
             try:

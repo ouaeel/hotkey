@@ -357,6 +357,18 @@ def _test_engine() -> str:
     assert eng.due(5.3, ctrl, lambda v: True) == []
     assert [b.index for b in eng.due(5.5, ctrl, lambda v: True)] == [11], "hold lost"
     assert eng.feed_up(6, 5.6) == [], "press fired after hold"
+    # A release just after the deadline can reach the hook before the 20 ms
+    # WM_TIMER has run due().  The hold matured, so it must still fire
+    # instead of the press/hold pair both being dropped.
+    eng = TriggerEngine([press, hold])
+    assert eng.feed_down(6, ctrl, 9.0) == []
+    assert [b.index for b in eng.feed_up(6, 9.45, mods=ctrl)] == [11], \
+        "release after deadline lost the hold"
+    assert eng.due(9.6, ctrl, lambda v: False) == []
+    # If the modifier is gone by the time it is released, the combo was not
+    # held and neither action may fire.
+    assert eng.feed_down(6, ctrl, 10.0) == []
+    assert eng.feed_up(6, 10.45, mods=0) == [], "hold fired without its modifier"
     # tap owning the combo replaces press entirely
     tap = Binding(index=12, mods=ctrl, vks=(6,), trigger="tap", hold_ms=400)
     eng = TriggerEngine([press, tap])
@@ -1082,6 +1094,7 @@ def _test_editor_trigger_roundtrip() -> str:
 
 def _test_hook_heartbeat() -> str:
     """A silently removed mouse hook is detected from real input."""
+    from . import app as app_module
     from .app import App
 
     app = App.__new__(App)
@@ -1100,8 +1113,15 @@ def _test_hook_heartbeat() -> str:
     old_pos = win32.get_cursor_pos
     old_buttons = win32.mouse_buttons_down
     old_age = win32.last_input_age
+    old_is_down = win32.is_key_down
+    old_clicks = win32.mouse_press_since_last_check
+    # These checks deliberately trigger the warning several times; keeping it
+    # out of the real log stops a diagnostic run from looking like a fault.
+    old_warning = app_module.log.warning
+    app_module.log.warning = lambda *_a, **_k: None
     win32.get_cursor_pos = lambda: (12, 10)
     win32.mouse_buttons_down = lambda: False
+    win32.mouse_press_since_last_check = lambda: False
     win32.last_input_age = lambda: 0.1
     try:
         # Cursor moved, but the hook callback never saw it.
@@ -1131,19 +1151,88 @@ def _test_hook_heartbeat() -> str:
         app._last_cursor_pos = (10, 10)
         app._last_mouse_activity = time.monotonic() - 10.0
         app._last_keyboard_activity = time.monotonic() - 10.0
-        old_is_down = win32.is_key_down
         win32.is_key_down = lambda vk: vk == 6
         app._check_hook_health()
         assert len(restarted) == 3, restarted
         assert 6 in app.engine.pressed, sorted(app.engine.pressed)
         assert app.engine._hold, app.engine._hold
         app.engine.feed_up(6, time.monotonic())
+
+        # A normal long hold or drag must not look like a dead hook: its
+        # press already reached the engine, so the silence that follows is
+        # expected.  Reinstalling here would momentarily unhook the mouse.
+        app.hook = None  # mouse-only config, like the live one
+        app.engine.pressed.add(6)
+        app._last_mouse_activity = time.monotonic() - 10.0
+        app._last_cursor_pos = (10, 10)
+        win32.get_cursor_pos = lambda: (10, 10)
+        app._check_hook_health()
+        assert len(restarted) == 3, restarted
+
+        # The same physical button is real evidence when the hook never saw
+        # its press (the down event was lost with the removed hook).
+        app.engine.pressed.clear()
+        app._last_mouse_activity = time.monotonic() - 10.0
+        app._last_cursor_pos = (10, 10)
+        app._check_hook_health()
+        assert len(restarted) == 4, restarted
+
+        # A quick click is already released by the time the check runs, so the
+        # held-button test cannot see it.  The "pressed since last check" bit
+        # must still catch it in a mouse-only config.
+        win32.is_key_down = lambda vk: False
+        win32.mouse_press_since_last_check = lambda: True
+        app._last_mouse_activity = time.monotonic() - 10.0
+        app._last_cursor_pos = (10, 10)
+        app._check_hook_health()
+        assert len(restarted) == 5, restarted
     finally:
+        app_module.log.warning = old_warning
         win32.get_cursor_pos = old_pos
         win32.mouse_buttons_down = old_buttons
+        win32.mouse_press_since_last_check = old_clicks
         win32.last_input_age = old_age
         win32.is_key_down = old_is_down
     return "silent hook removal recovered"
+
+
+def _test_wake_rearm() -> str:
+    """Sleep resume and session unlock must rebuild the input hooks."""
+    from . import app as app_module
+    from .app import App, REARM_DELAY_MS, TIMER_REARM
+
+    class FakeUser32:
+        def __init__(self):
+            self.timers = []
+
+        def SetTimer(self, hwnd, timer_id, ms, callback):
+            value = hwnd.value if hasattr(hwnd, "value") else hwnd
+            self.timers.append((int(value), timer_id, ms))
+            return 1
+
+    app = App.__new__(App)
+    app.hwnd = 4321
+    fake = FakeUser32()
+    old_user32 = app_module.win32.user32
+    try:
+        app_module.win32.user32 = fake
+        app._schedule_rearm()
+        assert fake.timers == [(4321, TIMER_REARM, REARM_DELAY_MS)], fake.timers
+    finally:
+        app_module.win32.user32 = old_user32
+
+    scheduled: list[int] = []
+    app._schedule_rearm = lambda: scheduled.append(1)
+    assert app._wndproc(4321, win32.WM_POWERBROADCAST,
+                        win32.PBT_APMRESUMEAUTOMATIC, 0) == 1
+    assert app._wndproc(4321, win32.WM_POWERBROADCAST,
+                        win32.PBT_APMRESUMESUSPEND, 0) == 1
+    assert app._wndproc(4321, win32.WM_WTSSESSION_CHANGE,
+                        win32.WTS_SESSION_UNLOCK, 0) == 0
+    # An ordinary suspend broadcast must not rearm (that would race the sleep).
+    app._wndproc(4321, win32.WM_POWERBROADCAST, 0x0004, 0)
+    assert len(scheduled) == 3, scheduled
+    return "hooks re-armed after resume/unlock"
 
 
 def _test_hotkey_actions_async() -> str:
@@ -1241,6 +1330,7 @@ def run(config_path: str, full: bool = False) -> int:
     results.check("injected mouse clicks", _test_injected_clicks)
     results.check("native hotkey fallback", _test_native_fallback)
     results.check("hook heartbeat recovery", _test_hook_heartbeat)
+    results.check("wake/unlock hook rearm", _test_wake_rearm)
     results.check("hotkey actions async", _test_hotkey_actions_async)
     results.check("editor trigger round-trip", _test_editor_trigger_roundtrip)
     results.check("silent startup", _test_silent_startup)

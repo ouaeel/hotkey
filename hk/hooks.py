@@ -336,7 +336,8 @@ class TriggerEngine:
         return fired
 
     def feed_up(self, vk: int, now: float,
-                app: str | None = None) -> list[Binding]:
+                app: str | None = None,
+                mods: int | None = None) -> list[Binding]:
         self.pressed.discard(vk)
         self._down_at.pop(vk, None)
         fired: list[Binding] = []
@@ -359,9 +360,25 @@ class TriggerEngine:
                 self._pending_press.pop(idx, None)
                 if now < deadline and self._scope_ok(b, app):
                     fired.append(b)
-        for idx, (b, _) in list(self._hold.items()):
-            if b.vks[0] == vk:
-                self._hold.pop(idx, None)
+        for idx, (b, deadline) in list(self._hold.items()):
+            if idx not in self._hold:
+                continue
+            if b.vks[0] != vk:
+                continue
+            self._hold.pop(idx, None)
+            # The 20 ms hold timer can lose the race against the release: the
+            # hook callback runs before the queued WM_TIMER, so a button let
+            # go just after its deadline used to drop both the hold and the
+            # pending press.  The button was demonstrably down at the
+            # deadline, so fire the hold here instead of losing it.
+            if now < deadline:
+                continue
+            if mods is not None and mods != b.mods:
+                continue
+            if not self._scope_ok(b, app):
+                continue
+            self._cancel_siblings(b)
+            fired.append(b)
         for idx in list(self._armed):
             b = self._by_index().get(idx)
             if b and vk in b.vks and not set(b.vks) <= self.pressed:
